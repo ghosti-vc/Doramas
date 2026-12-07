@@ -1,9 +1,10 @@
 {
   "id": "doramax",
   "name": "Doramas",
+  "color": "#B266FF",
   "description": "K-dramas en español latino, en emisión, K-Dramas, películas.",
   "author": "Ghosti-vc",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "apiVersion": 9,
   "entry": "plugin.js",
   "capabilities": ["home", "browse", "search", "episodes", "resolve"],
