@@ -3,7 +3,7 @@
   "name": "Doramas",
   "description": "K-dramas en español latino, en emisión, K-Dramas, películas.",
   "author": "Ghosti-vc",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "apiVersion": 9,
   "entry": "plugin.js",
   "capabilities": ["home", "browse", "search", "episodes", "resolve"],
