@@ -54,7 +54,6 @@ async function getHtml(url) {
 }
 
 // Lee tarjetas de un trozo de HTML: enlaces /serie/<slug>/ o /pelicula/<slug>/.
-// OJO: el HTML real del sitio no se ha comprobado; hay que probarlo con node sdk/run.mjs.
 function cards(html) {
   const byUrl = new Map(); // url -> { kind, slug, title, alt, poster }
   const re = /<a[^>]+href=["'](https:\/\/tudorama\.com\/(serie|pelicula)\/([a-z0-9-]+)\/)["'][^>]*>([\s\S]*?)<\/a>/gi;
@@ -508,7 +507,7 @@ async function dyEpisodes(url) {
     userMessage: tr("No se encontró la lista de capítulos de este título.", "No episode list found for this title."),
   });
   const list = Array.from(eps.values()).sort((a, b) => a.number - b.number);
-  return { series: { title, poster: og ? og[1] : undefined }, episodes: list };
+  return { series: { title, poster: og ? og[1] : undefined }, episodes: marcarSiguiente(list) };
 }
 
 // Orden de preferencia de los servidores de DoramasYT (los que más a menudo entregan el video).
@@ -569,7 +568,7 @@ async function dlEpisodes(url) {
     userMessage: tr("No se encontró la lista de capítulos de este título.", "No episode list found for this title."),
   });
   const list = Array.from(eps.values()).sort((a, b) => (a.season - b.season) || (a.number - b.number));
-  return { series: { title, poster }, episodes: list };
+  return { series: { title, poster }, episodes: marcarSiguiente(list) };
 }
 
 // Dooplay: cada opción pide /wp-json/dooplayer/v2/<post>/<tipo>/<nume> y recibe { embed_url }.
@@ -724,7 +723,7 @@ async function dfEpisodes(spec) {
   log("df episodes: " + list.length);
   if (!list.length) throw kino.error("not_found", "sin capítulos en DoramasFlix", { userMessage: tr("No se encontró la lista de capítulos de este título.", "No episode list found for this title.") });
   list.sort((a, b) => (a.season - b.season) || (a.number - b.number));
-  return { series: { title }, episodes: list };
+  return { series: { title }, episodes: marcarSiguiente(list) };
 }
 
 // Los enlaces "embedshortener" llevan el enlace real escondido en base64 (sin ejecutar nada).
@@ -859,7 +858,7 @@ export async function episodes(ref) {
       alts.sort((x, y) => (SRC_PRIO[x.slice(0, 2)] || 0) - (SRC_PRIO[y.slice(0, 2)] || 0));
       return alts.length > 1 ? Object.assign({}, e, { ref: "mx|" + alts.join("||") }) : e;
     });
-    return Object.assign({}, best, { episodes: eps });
+    return Object.assign({}, best, { episodes: marcarSiguiente(eps) });
   }
   if (raw.startsWith("df|")) return dfEpisodes(raw.slice(3));
   if (raw.startsWith("dl|")) return dlEpisodes(raw.slice(3));
@@ -926,7 +925,7 @@ export async function episodes(ref) {
     userMessage: tr("No se encontró la lista de capítulos de este título.", "No episode list found for this title."),
   });
   const list = Array.from(eps.values()).sort((a, b) => (a.season - b.season) || (a.number - b.number));
-  return { series: { title, poster: og ? og[1] : undefined }, episodes: list };
+  return { series: { title, poster: og ? og[1] : undefined }, episodes: marcarSiguiente(list) };
 }
 
 // ---- Reproducción -----------------------------------------------------------------------------
@@ -1228,12 +1227,50 @@ function firstSuccess(tasks) {
   });
 }
 
-// Capítulo con varias fuentes: se prueba la primera y, si falla o tarda, se pasa a la siguiente.
 // kino.sleep solo acepta hasta 5000 ms: se espera en tandas.
 async function sleepUpTo(ms) {
   let left = ms;
   while (left > 0) { const t = Math.min(left, 4500); await kino.sleep(t); left -= t; }
   return null;
+}
+
+// ---- Precarga del capítulo siguiente -------------------------------------------------------------
+// Al abrir una lista de capítulos se apunta cuál va después de cuál; al reproducir uno, el siguiente
+// se resuelve en segundo plano y se guarda, así al pulsarlo arranca al instante.
+const ORDEN = new Map();       // capítulo -> capítulo siguiente
+const FUENTE_OK = new Map();   // serie -> fuente que ya funcionó (se pone primera la próxima vez)
+const resCache = new Map();
+const CACHE_MS = 10 * 60 * 1000;
+let prefetching = "";
+let ultimaFuente = "";
+
+function marcarSiguiente(list) {
+  for (let i = 0; i < list.length - 1; i++) ORDEN.set(list[i].ref, list[i + 1].ref);
+  return list;
+}
+
+// Nombre de la serie dentro de una referencia (para recordar por dónde funcionó).
+function serieKey(ref) {
+  const r = String(ref || "").replace(/^mx\|/, "").split("||")[0];
+  const m = /\/(?:ver|episodes|tvshows|dorama)\/([a-z0-9-]+?)(?:-s\d+x\d+|-\d+x\d+|-episodio-\d+)?\/?$/i.exec(r);
+  return m ? m[1] : "";
+}
+
+// Deja el capítulo siguiente resuelto. No bloquea: si el runtime corta la promesa, se pierde y ya está.
+function prefetch(ref) {
+  if (!ref || prefetching === ref) return;
+  const hit = resCache.get(ref);
+  if (hit && Date.now() - hit.t < CACHE_MS) return;
+  prefetching = ref;
+  log("precarga: siguiente capítulo");
+  withTimeout(resolveInner(ref), 20000)
+    .then((v) => {
+      if (!v || !v.url) return;
+      resCache.set(ref, { t: Date.now(), v });
+      log("precarga lista: " + hostOf(v.url));
+    })
+    .catch(() => log("precarga falló"))
+    .then(() => { if (prefetching === ref) prefetching = ""; });
 }
 
 async function resolveAny(refs) {
@@ -1252,7 +1289,7 @@ async function resolveAny(refs) {
     resolveInner(r).then((v) => {
       if (!v) return;
       const k = rankOf(v);
-      if (!winner || k < winner.k) { winner = { v, k }; if (!winAt) winAt = Date.now(); }
+      if (!winner || k < winner.k) { winner = { v, k, src: r.slice(0, 2) }; if (!winAt) winAt = Date.now(); }
     }).catch((e) => { lastErr = e; log("resolve: " + r.slice(0, 2) + " falló"); }).then(() => { pending--; });
   };
   // Las fuentes arrancan una tras otra (cada 4 s o en cuanto la anterior falla) sin soltar las anteriores;
@@ -1270,7 +1307,7 @@ async function resolveAny(refs) {
     } else if (pending === 0 && next >= refs.length) break;
     await kino.sleep(250);
   }
-  if (winner) return winner.v;
+  if (winner) { ultimaFuente = winner.src || ""; return winner.v; }
   throw lastErr && lastErr.code ? lastErr : kino.error("unavailable", "ninguna fuente entregó el video", {
     userMessage: tr(
       "Ningún servidor de este capítulo se pudo abrir desde aquí. Prueba otro capítulo o título.",
@@ -1281,13 +1318,23 @@ async function resolveAny(refs) {
 
 export async function resolve(ref) {
   await null;
+  const raw = String(ref || "");
+  const hit = resCache.get(raw);
+  if (hit && Date.now() - hit.t < CACHE_MS) { log("resolve: en caché"); return hit.v; }
   softPool = [];
   try {
-    return await resolveInner(ref);
+    const v = await resolveInner(raw);
+    resCache.set(raw, { t: Date.now(), v });
+    const k = serieKey(raw);
+    if (k && ultimaFuente) FUENTE_OK.set(k, ultimaFuente);
+    const sig = ORDEN.get(raw);
+    if (sig) prefetch(sig);
+    return v;
   } catch (e) {
     if (softPool.length) {
       const v = softPool[0];
       log("resolve: se entrega el video de reserva (" + v.label + ")");
+      resCache.set(raw, { t: Date.now(), v });
       return v;
     }
     throw e;
@@ -1298,7 +1345,15 @@ async function resolveInner(ref) {
   await null;
   const t0 = Date.now();
   const raw = String(ref || "");
-  if (raw.startsWith("mx|")) return resolveAny(raw.slice(3).split("||").filter((x) => x && x.indexOf("tt:") !== 0).slice(0, 6));
+  if (raw.startsWith("mx|")) {
+    const key = serieKey(raw);
+    const pref = key ? FUENTE_OK.get(key) : "";
+    let refs = raw.slice(3).split("||").filter((x) => x && x.indexOf("tt:") !== 0);
+    // La fuente que funcionó la vez anterior va primera: mismo host, mismo camino conocido.
+    if (pref) refs.sort((a, b) => (a.slice(0, 2) === pref ? -1 : 0) - (b.slice(0, 2) === pref ? -1 : 0));
+    if (pref) log("resolve: repito la fuente " + pref);
+    return resolveAny(refs.slice(0, 6));
+  }
   if (raw.startsWith("df|")) return dfResolve(raw.slice(3));
   if (raw.startsWith("dl|")) return dlResolve(raw.slice(3));
   if (raw.startsWith("dy|")) return dyResolve(raw.slice(3));
